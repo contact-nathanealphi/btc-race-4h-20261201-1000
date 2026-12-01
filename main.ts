@@ -3,23 +3,34 @@
 // Two engines share one long-only position, tracked as lots:
 //
 // 1) Thrust core (the profit engine). When the 30-bar return reaches
-//    +38 bps the bot buys a $400 core lot and rides it with a 90 bp
-//    trailing stop under the highest close since entry (a -220 bp
-//    disaster stop is the only other exit). On a pullback of 60 bps or
-//    more below that peak, with the 30-bar return still positive and
-//    the latest bar ticking up, it adds a $200 lot (at most two adds).
-//    A 15-bar cooldown follows every core exit. Momentum thrusts are
-//    the one entry family that stayed profitable on every 24-hour
-//    Orca window tested; EMA-cross and breakout-chase entries lost.
+//    +38 bps AND the 30-bar Kaufman efficiency ratio (net move over
+//    total path) is at least 0.42 — the move travelled in a straight
+//    line rather than chopping — the bot buys a $400 core lot and
+//    rides it with a 90 bp trailing stop under the highest close
+//    since entry (a -220 bp disaster stop is the only other exit).
+//    The efficiency gate is what keeps thrust entries out of chop,
+//    where the ungated core bled most in testing. On a pullback of
+//    60 bps or more below that peak, with the 30-bar return still
+//    positive and the latest bar ticking up, it adds a $200 lot (at
+//    most two adds). A 15-bar cooldown follows every core exit.
+//    Momentum thrusts are the one entry family that stayed
+//    profitable on every 24-hour Orca window tested; EMA-cross and
+//    breakout-chase entries lost.
 //
 // 2) Pace lots (the trade-count engine). The race only pays entries
 //    with 20+ trades in 240 bars, so $102 lots buy 15-bar dips
-//    (return <= -25 bps with an uptick) and exit at +55 bps, -40 bps,
+//    (return <= -30 bps with an uptick) and exit at +55 bps, -40 bps,
 //    or after 60 bars. Up to four lots overlap, spaced 6 bars apart,
 //    against a pace target of 24 trades; a cash reserve keeps the
-//    core from starving them. Overlapping lots are what lets the
-//    exits stay wide enough to beat the ~15 bp round-trip cost while
-//    the fills still arrive fast enough to clear the bar.
+//    core from starving them. Entry discipline follows a deficit
+//    ladder instead of a cliff: while the bot is on pace only true
+//    -30 bp dips fire; each trade of deficit beyond the first
+//    relaxes the dip threshold by 12 bps, and only a deficit of
+//    four or more buys unconditionally. That keeps forced buys —
+//    the main fee bleed in chop — rare and late, while the ladder
+//    still guarantees the 20-trade bar. Overlapping lots are what
+//    lets the exits stay wide enough to beat the ~15 bp round-trip
+//    cost while the fills still arrive fast enough to clear the bar.
 //
 // Drawdown tiers guard the 25% race limit from far away: at 5%
 // drawdown core buys halve and pace lots cap at one; at 9% core
@@ -57,7 +68,10 @@ const PACER_SL_BPS = 40;
 const PACER_SL_TIER3_BPS = 20;
 const PACER_HOLD = 60;
 const PACER_TARGET_CAP = 24;
-const PACER_DIP_R15_BPS = -25;
+const PACER_DIP_R15_BPS = -30;
+const PACER_LADDER_RELAX_BPS = 12;
+const CORE_ER_MIN = 0.42;
+const ER_WINDOW = 30;
 
 const MIN_SELL_USD = 101_000_000n;
 const RESERVE_HIGH = 230_000_000n;
@@ -166,6 +180,15 @@ function retBps(back: number): number {
   return (closes[n - 1] / closes[n - 1 - back] - 1) * 10000;
 }
 
+function efficiencyRatio(window: number): number {
+  const n = closes.length;
+  if (n <= window) return 1;
+  const net = Math.abs(closes[n - 1] - closes[n - 1 - window]);
+  let path = 0;
+  for (let i = n - window; i < n; i++) path += Math.abs(closes[i] - closes[i - 1]);
+  return path > 0 ? net / path : 0;
+}
+
 function room(usdQ: bigint, posValQ: bigint): boolean {
   return cashQ >= usdQ && posValQ + usdQ <= (equityQ * 99n) / 100n;
 }
@@ -182,6 +205,7 @@ function decide(seq: number, closeRaw: bigint): Order[] {
   if (closes.length < 32 || k < 0) return [];
   const r15 = retBps(15);
   const r30 = retBps(30);
+  const er30 = efficiencyRatio(ER_WINDOW);
   const uptick = close > closes[closes.length - 2];
   const posValQ = valueQuote(totalQty(), closeRaw);
   const tier = dd >= 0.13 ? 3 : dd >= 0.09 ? 2 : dd >= 0.05 ? 1 : 0;
@@ -224,7 +248,7 @@ function decide(seq: number, closeRaw: bigint): Order[] {
   if (tier <= 1) {
     const coreUsd = tier === 0 ? CORE_USD : CORE_USD / 2n;
     if (cq <= 0n && k >= coreCoolUntil) {
-      if (r30 >= MOM_R30_BPS && room(coreUsd, posValQ) && cashQ >= coreUsd + reserve) {
+      if (r30 >= MOM_R30_BPS && er30 >= CORE_ER_MIN && room(coreUsd, posValQ) && cashQ >= coreUsd + reserve) {
         return [{ side: "buy", client_id: "c" + seq, symbol: SYMBOL, notional_quote_units: coreUsd.toString(), max_slippage_bps: SLIP_BPS }];
       }
     } else if (cq > 0n && coreAdds < CORE_MAX_ADDS && k - lastCoreBuy >= CORE_ADD_SPACING) {
@@ -242,7 +266,10 @@ function decide(seq: number, closeRaw: bigint): Order[] {
   const maxLots = tier >= 1 ? 1 : PACER_MAX_LOTS;
   if (deficit > 0 && plats.length < maxLots && k - lastPacerBuy >= PACER_SPACING && room(PACER_USD, posValQ)) {
     if (!(tier === 3 && trades >= 20)) {
-      const fire = (r15 <= PACER_DIP_R15_BPS && uptick) || deficit >= 3;
+      const ladderDip = deficit >= 2
+        ? PACER_DIP_R15_BPS + PACER_LADDER_RELAX_BPS * (deficit - 1)
+        : PACER_DIP_R15_BPS;
+      const fire = (r15 <= ladderDip && uptick) || deficit >= 4;
       if (fire) {
         return [{ side: "buy", client_id: "p" + seq, symbol: SYMBOL, notional_quote_units: PACER_USD.toString(), max_slippage_bps: SLIP_BPS }];
       }
